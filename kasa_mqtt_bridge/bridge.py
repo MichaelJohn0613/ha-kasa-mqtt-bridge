@@ -30,7 +30,7 @@ kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
 BASE = "kasa_bridge"
 STATUS = f"{BASE}/status"
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 STORE = "/share/kasa_mqtt_bridge/devices.json"
 OLD_STORE = "/data/devices.json"
 UI_PORT = 8642
@@ -1061,11 +1061,12 @@ the TP-Link integration first, or the new one gets "_2" on the end.</p>
 const $=s=>document.querySelector(s), api=(p,b)=>fetch('api/'+p,{method:b===undefined?'GET':'POST',
  headers:{'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)})
  .then(async r=>{const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j});
+const fmtState=v=>{try{const o=JSON.parse(v);if(o&&typeof o==='object')return (o.state||'')+(o.brightness!=null?' '+Math.round(o.brightness)+'%':'');}catch(e){}return v;};
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 let rows=[];
 async function loadCur(){const l=await api('list');$('#cur').innerHTML='<tr><th>Name</th><th>IP</th><th>Entity</th><th>Status</th><th></th></tr>'+
  l.map(d=>`<tr><td>${esc(d.device?d.device+' / ':'')}${esc(d.name)}</td><td>${esc(d.host)}</td><td>${esc(d.entity_id||'(auto)')}</td>
- <td class="${d.online?'ok':'bad'}">${d.online?('online'+(d.state?' · '+esc(d.state):'')):'offline'}</td>
+ <td class="${d.online?'ok':'bad'}">${d.online?('online'+(d.state?' · '+esc(fmtState(d.state)):'')):'offline'}</td>
  <td>${d.source==='added'?`<button class="del" data-k="${esc(d.key)}">Remove</button>`:d.source==='converted'?'<span class="muted">tracked by MAC</span>':'<span class="muted">in Configuration (IP only)</span>'}</td></tr>`).join('');
  $('#track').style.display=l.some(d=>d.source==='config')?'':'none';
  document.querySelectorAll('.del').forEach(b=>b.onclick=async()=>{if(!confirm('Remove from bridge? Its entity disappears from HA.'))return;
