@@ -23,14 +23,15 @@ from importlib.metadata import version as _v
 import aiomqtt
 import yaml
 from aiohttp import web
-from kasa import (Credentials, DeviceType, Discover, Module,
+from kasa import (Credentials, Device, DeviceType, Discover, Module,
                   UnsupportedDeviceError)
+from kasa.iot import IotDevice
 
 kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
 BASE = "kasa_bridge"
 STATUS = f"{BASE}/status"
-VERSION = "1.11.0"
+VERSION = "1.11.1"
 STORE = "/share/kasa_mqtt_bridge/devices.json"
 OLD_STORE = "/data/devices.json"
 UI_PORT = 8642
@@ -154,6 +155,25 @@ def ha_state(entity_id):
         raise
 
 
+async def open_device(host, creds, timeout, on_raw=None):
+    """Discover and connect to a device. Newer Kasa devices (e.g. HS300 on
+    KLAP) announce a generic family like IOT.SMARTPLUGSWITCH, so discovery
+    alone opens a power strip as a single plug and its outlets are missing.
+    For IOT devices reconnect so the class is chosen from the device's own
+    sysinfo, as the TP-Link integration does."""
+    kw = {"on_discovered_raw": on_raw} if on_raw else {}
+    dev = await Discover.discover_single(host, credentials=creds,
+                                         discovery_timeout=timeout, **kw)
+    if dev is None or not isinstance(dev, IotDevice):
+        return dev
+    config = dev.config
+    try:
+        await dev.disconnect()
+    except Exception:
+        pass
+    return await Device.connect(config=config)
+
+
 def norm(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
@@ -196,9 +216,8 @@ class Conn:
         async with self.lock:
             try:
                 if self.dev is None:
-                    self.dev = await Discover.discover_single(
-                        self.host, credentials=self.creds, discovery_timeout=5,
-                        on_discovered_raw=self._raw)
+                    self.dev = await open_device(self.host, self.creds, 5,
+                                                 self._raw)
                     if self.dev is None:
                         raise ConnectionError(f"no reply from {self.host}")
                 await self.dev.update()
@@ -423,7 +442,7 @@ class Entity:
         else:
             log.error("%s: command %s FAILED after 3 attempts", self.name, payload)
         await self.conn.update(force=True)
-        await self.publish(client)
+        await safe_publish(self, client)
 
 
 
@@ -552,6 +571,27 @@ class HubEntry:
                 self.values[stopic] = s["val"]
 
 
+async def safe_publish(e, client, force=False):
+    """Publish one entity; a device-side error marks just that entity
+    offline instead of tearing down the MQTT session for every device."""
+    try:
+        await e.publish(client, force=force)
+    except aiomqtt.MqttError:
+        raise
+    except Exception as ex:
+        if not getattr(e, "error_logged", False):
+            log.warning("%s (%s): can't read state: %r", e.name, e.conn.host, ex)
+            e.error_logged = True
+        if e.online is not False:
+            try:
+                await client.publish(f"{e.t}/availability", "offline", retain=True)
+            except aiomqtt.MqttError:
+                raise
+            e.online = False
+        return
+    e.error_logged = False
+
+
 class Bridge:
     def __init__(self, opts):
         self.opts = opts
@@ -641,14 +681,14 @@ class Bridge:
         for c in self.conns.values():
             await c.update(force=True)
             for e in c.entities:
-                await e.publish(client, force=True)
+                await safe_publish(e, client, force=True)
 
     async def poll(self, conn, client):
         hub = any(getattr(e, "is_hub", False) for e in conn.entities)
         while True:
             await conn.update()
             for e in conn.entities:
-                await e.publish(client)
+                await safe_publish(e, client)
             await asyncio.sleep(self.hub_interval if hub else self.interval)
 
     async def session(self, client):
@@ -724,8 +764,7 @@ class Bridge:
         async def ask(ip):
             async with probe:
                 try:
-                    d = await Discover.discover_single(
-                        ip, credentials=self.creds, discovery_timeout=3)
+                    d = await open_device(ip, self.creds, 3)
                     if d is not None:
                         devs[ip] = d
                 except UnsupportedDeviceError as ex:
