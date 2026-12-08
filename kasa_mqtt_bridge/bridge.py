@@ -31,7 +31,7 @@ kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
 BASE = "kasa_bridge"
 STATUS = f"{BASE}/status"
-VERSION = "1.11.1"
+VERSION = "1.11.2"
 STORE = "/share/kasa_mqtt_bridge/devices.json"
 OLD_STORE = "/data/devices.json"
 UI_PORT = 8642
@@ -407,7 +407,11 @@ class Entity:
         # Up to 3 attempts, reconnecting in between: a missed OFF (dosing pump,
         # toaster) matters more than a slightly late one.
         for attempt in range(1, 4):
-            if not await self.conn.update(force=True):
+            # First try goes straight to the device when the connection is
+            # already up (no refresh first - that's a full extra round trip,
+            # seconds on TPAP). Retries refresh/reconnect before sending.
+            fast = attempt == 1 and self.conn.dev is not None and self.conn.online
+            if not fast and not await self.conn.update(force=True):
                 ok = False
             else:
                 try:
