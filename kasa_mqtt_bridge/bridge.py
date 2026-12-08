@@ -30,7 +30,7 @@ kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
 BASE = "kasa_bridge"
 STATUS = f"{BASE}/status"
-VERSION = "1.9.1"
+VERSION = "1.10.0"
 STORE = "/share/kasa_mqtt_bridge/devices.json"
 OLD_STORE = "/data/devices.json"
 UI_PORT = 8642
@@ -421,6 +421,19 @@ SENSOR_SPECS = [
 ]
 
 
+# HA TP-Link integration feature id -> (bridge sensor suffix, HA domain), used to
+# carry a hub's sensor entity IDs over when migrating it.
+HA_FEATURES = {
+    "motion_detected": ("motion", "binary_sensor"),
+    "is_open": ("open", "binary_sensor"),
+    "water_alert": ("water_alert", "binary_sensor"),
+    "battery_low": ("battery_low", "binary_sensor"),
+    "temperature": ("temperature", "sensor"),
+    "humidity": ("humidity", "sensor"),
+    "battery_level": ("battery", "sensor"),
+}
+
+
 class HubEntry:
     """A TP-Link hub: publishes every sensor paired to it (read-only)."""
     is_hub = True
@@ -788,6 +801,10 @@ class Bridge:
         plan = []
         for e in entries:
             eid = e["entry_id"]
+            hub_row = self._hub_plan(e, ereg, dreg, dev_by_id, by_mac, by_host, autos)
+            if hub_row is not None:
+                plan.append(hub_row)
+                continue
             mains = [x for x in ereg if x.get("config_entry_id") == eid
                      and x["entity_id"].split(".")[0] in ("switch", "light")
                      and not x.get("entity_category") and not x.get("disabled_by")]
@@ -883,6 +900,63 @@ class Bridge:
         return {"plan": sorted(plan, key=lambda r: r["title"] or ""),
                 "automations_read": len(autos)}
 
+    def _hub_plan(self, e, ereg, dreg, dev_by_id, by_mac, by_host, autos):
+        """Plan row for a TP-Link hub entry: map each paired sensor's old entity
+        ID onto the sensor the bridge will publish (matched by device id), so
+        automations keep working. None if this entry isn't a hub."""
+        eid = e["entry_id"]
+        devices = [d for d in dreg if eid in (d.get("config_entries") or [])]
+        macs = {norm(c[1]) for d in devices
+                for c in (d.get("connections") or []) if c[0] == "mac"}
+        old_host = (e.get("data") or {}).get("host")
+        target = next((by_mac[m] for m in macs if m in by_mac), None) \
+            or by_host.get(old_host)
+        hub_r = next((r for r in (target or {}).get("rows", [])
+                      if r["kind"] == "hub"), None)
+        if hub_r is None:
+            return None
+        row = {"entry_id": eid, "title": e.get("title"), "host": target["host"],
+               "model": target["model"], "items": [], "warnings": [], "checks": [],
+               "info": [], "automations": sorted({a for a, js in autos if any(
+                   d["id"] in js for d in devices)})}
+        id_map, skipped = {}, 0
+        for x in ereg:
+            if x.get("config_entry_id") != eid or x.get("disabled_by"):
+                continue
+            dom = x["entity_id"].split(".")[0]
+            d = dev_by_id.get(x.get("device_id")) or {}
+            uid = str(x.get("unique_id") or "")
+            feat = next((f for f in HA_FEATURES if uid.endswith("_" + f)), None)
+            tid = next((str(i[1]) for i in (d.get("identifiers") or [])
+                        if i[0] == "tplink"), None)
+            if not d.get("via_device_id") or not feat or not tid \
+                    or dom != HA_FEATURES[feat][1]:
+                skipped += 1
+                continue
+            suffix = HA_FEATURES[feat][0]
+            id_map[f"{norm(tid)}_{suffix}"] = x["entity_id"]
+            row["items"].append({
+                "old_entity_id": x["entity_id"], "key": None, "kind": "hub",
+                "in_bridge": False, "match": "device id",
+                "new_label": f"{d.get('name_by_user') or d.get('name')} {suffix}"})
+        if not id_map:
+            row["warnings"].append("no sensor entities found to carry over")
+        if skipped:
+            row["info"].append(f"{skipped} other entities (signal, RSSI, hub "
+                               "controls...) are not carried over")
+        base = hub_r["key"]
+        have = {d["key"] for d in self.configs()}
+        key = base if base not in have else base + "_ids"
+        if base in have:
+            row["info"].append("replaces the side-by-side test entry on the bridge")
+        for i in row["items"]:
+            i["key"] = key
+        row["hub"] = {"key": key, "replace": base if base in have else None,
+                      "name": target["alias"] or "Hub", "host": target["host"],
+                      "mac": target["mac"], "kind": "hub", "id_prefix": "",
+                      "id_map": id_map}
+        return row
+
     async def migrate(self, entry_ids):
         loop = asyncio.get_running_loop()
         run = lambda f, *a: loop.run_in_executor(None, f, *a)  # noqa: E731
@@ -892,6 +966,9 @@ class Bridge:
             if not row or not row["items"] or any("key" not in i for i in row["items"]):
                 results.append({"title": eid, "error": "not in the current plan, "
                                 "or not fully matched - build the plan again"})
+                continue
+            if row.get("hub"):
+                await self._migrate_hub(row, run, results, added)
                 continue
             try:
                 await run(remove_config_entry, eid)
@@ -928,6 +1005,34 @@ class Bridge:
                             "ok": st is not None and dup is None,
                             "state": st, "duplicate": dup is not None})
         return {"results": results}
+
+    async def _migrate_hub(self, row, run, results, added):
+        hub = dict(row["hub"])
+        replace = hub.pop("replace", None)
+        if replace:                    # clear the side-by-side test entities
+            store = load_store()
+            save_store([d for d in store if d["key"] != replace])
+            live = next((x for x in self.entities if x.key == replace), None)
+            if live is not None:
+                self.removed.append({"key": replace, "topics": live.topics()})
+            self.reload.set()
+            await asyncio.sleep(6)
+        try:
+            await run(remove_config_entry, row["entry_id"])
+        except Exception as ex:
+            results.append({"title": row["title"], "error":
+                            f"could not remove it from TP-Link: {ex}"})
+            return
+        ids = list(hub["id_map"].values())
+        for _ in range(20):            # wait until the old entity IDs are gone
+            if all([await run(ha_state, i) is None for i in ids]):
+                break
+            await asyncio.sleep(1)
+        store = load_store()
+        store.append(hub)
+        save_store(store)
+        added.extend((row["title"], i) for i in ids)
+        log.info("migrated hub %s (%d sensor entities)", row["title"], len(ids))
 
     def ui_app(self):
         app = web.Application(middlewares=[only_ingress])
@@ -1046,7 +1151,7 @@ color:#eee;border:1px solid #444;border-radius:4px;padding:5px}.muted{color:#999
 <p><button id="track" style="display:none">Track Configuration devices by MAC</button> <span id="tmsg" class="muted"></span></p>
 <h2>Migrate from the TP-Link integration</h2>
 <p class="muted">Build a plan first - nothing changes until you click Migrate. Each ticked device
-is removed from TP-Link Smart Home and added here under the same entity IDs. Take a backup first.
+(including hubs - their sensors keep their entity IDs) is removed from TP-Link Smart Home and added here under the same entity IDs. Take a backup first.
 Devices used by automations through device triggers/actions are unticked: those automations need
 editing afterwards.</p>
 <button id="plan">Build migration plan</button> <button id="mig" disabled>Migrate selected</button>
@@ -1102,8 +1207,8 @@ $('#plan').onclick=async()=>{$('#plan').disabled=true;$('#pmsg').textContent='Sc
    h+=`<tr><td>${ok&&!done?`<input type=checkbox class="mpick" data-e="${esc(p.entry_id)}" ${p.automations.length||(p.checks||[]).length?'':'checked'}>`:''}</td>
    <td>${esc(p.title)}<div class="muted">${esc(p.model)} ${esc(p.host)}</div></td>
    <td>${p.items.map(i=>`${esc(i.old_entity_id)}${i.key?` &rarr; ${esc(i.new_label)} <span class="muted">(${esc(i.match)})</span>`:''}`).join('<br>')}</td>
-   <td>${p.warnings.map(w=>`<div class="bad">${esc(w)}</div>`).join('')}${(p.checks||[]).map(w=>`<div class="warn">${esc(w)}</div>`).join('')}${p.automations.length?`<div class="warn">Device-based automations to edit after: ${p.automations.map(esc).join(', ')}</div>`:''}${done?'<span class="ok">already on bridge</span>':''}</td></tr>`});
-  $('#ptab').innerHTML=h;$('#pmsg').textContent=`${r.plan.length} TP-Link devices with on/off entities. Read ${r.automations_read} automations/scripts.`;
+   <td>${p.warnings.map(w=>`<div class="bad">${esc(w)}</div>`).join('')}${(p.checks||[]).map(w=>`<div class="warn">${esc(w)}</div>`).join('')}${(p.info||[]).map(w=>`<div class="muted">${esc(w)}</div>`).join('')}${p.automations.length?`<div class="warn">Device-based automations to edit after: ${p.automations.map(esc).join(', ')}</div>`:''}${done?'<span class="ok">already on bridge</span>':''}</td></tr>`});
+  $('#ptab').innerHTML=h;$('#pmsg').textContent=`${r.plan.length} TP-Link devices (on/off devices and hubs). Read ${r.automations_read} automations/scripts.`;
   const upd=()=>$('#mig').disabled=!document.querySelector('.mpick:checked');document.querySelectorAll('.mpick').forEach(c=>c.onchange=upd);upd();
  }catch(e){$('#pmsg').textContent='Plan failed: '+e.message}$('#plan').disabled=false};
 $('#mig').onclick=async()=>{const ids=[...document.querySelectorAll('.mpick:checked')].map(c=>c.dataset.e);
