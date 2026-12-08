@@ -30,7 +30,7 @@ kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
 BASE = "kasa_bridge"
 STATUS = f"{BASE}/status"
-VERSION = "1.10.0"
+VERSION = "1.10.1"
 STORE = "/share/kasa_mqtt_bridge/devices.json"
 OLD_STORE = "/data/devices.json"
 UI_PORT = 8642
@@ -898,7 +898,7 @@ class Bridge:
             plan.append(row)
         self.last_plan = {r["entry_id"]: r for r in plan}
         return {"plan": sorted(plan, key=lambda r: r["title"] or ""),
-                "automations_read": len(autos)}
+                "automations_read": len(autos), "entries": len(entries)}
 
     def _hub_plan(self, e, ereg, dreg, dev_by_id, by_mac, by_host, autos):
         """Plan row for a TP-Link hub entry: map each paired sensor's old entity
@@ -906,19 +906,29 @@ class Bridge:
         automations keep working. None if this entry isn't a hub."""
         eid = e["entry_id"]
         devices = [d for d in dreg if eid in (d.get("config_entries") or [])]
-        macs = {norm(c[1]) for d in devices
-                for c in (d.get("connections") or []) if c[0] == "mac"}
-        old_host = (e.get("data") or {}).get("host")
-        target = next((by_mac[m] for m in macs if m in by_mac), None) \
-            or by_host.get(old_host)
-        hub_r = next((r for r in (target or {}).get("rows", [])
-                      if r["kind"] == "hub"), None)
-        if hub_r is None:
+        # A hub is recognised from HA's own registry (children linked through
+        # via_device), so it doesn't depend on the scan being able to open it
+        # while the bridge already holds a session to it.
+        parent = next((d for d in devices if not d.get("via_device_id")), None)
+        if parent is None or not any(d.get("via_device_id") for d in devices):
             return None
-        row = {"entry_id": eid, "title": e.get("title"), "host": target["host"],
-               "model": target["model"], "items": [], "warnings": [], "checks": [],
-               "info": [], "automations": sorted({a for a, js in autos if any(
+        mac = next((c[1] for c in (parent.get("connections") or [])
+                    if c[0] == "mac"), "")
+        old_host = (e.get("data") or {}).get("host")
+        target = by_mac.get(norm(mac)) or by_host.get(old_host) or {}
+        bridged = next((x for x in self.entities if getattr(x, "is_hub", False)
+                        and (norm(x.cfg.get("mac")) == norm(mac) and mac
+                             or x.conn.host == old_host)), None)
+        host = target.get("host") or old_host
+        if bridged is not None and bridged.conn.online:
+            host = bridged.conn.host
+        row = {"entry_id": eid, "title": e.get("title"), "host": host,
+               "model": target.get("model") or parent.get("model") or "",
+               "items": [], "warnings": [], "checks": [], "info": [],
+               "automations": sorted({a for a, js in autos if any(
                    d["id"] in js for d in devices)})}
+        if not mac:
+            row["warnings"].append("no MAC address in HA's device registry")
         id_map, skipped = {}, 0
         for x in ereg:
             if x.get("config_entry_id") != eid or x.get("disabled_by"):
@@ -939,21 +949,23 @@ class Bridge:
                 "old_entity_id": x["entity_id"], "key": None, "kind": "hub",
                 "in_bridge": False, "match": "device id",
                 "new_label": f"{d.get('name_by_user') or d.get('name')} {suffix}"})
-        if not id_map:
-            row["warnings"].append("no sensor entities found to carry over")
+        if not id_map:          # children aren't sensors: a strip, not a hub
+            return None
         if skipped:
             row["info"].append(f"{skipped} other entities (signal, RSSI, hub "
                                "controls...) are not carried over")
-        base = hub_r["key"]
-        have = {d["key"] for d in self.configs()}
-        key = base if base not in have else base + "_ids"
-        if base in have:
-            row["info"].append("replaces the side-by-side test entry on the bridge")
+        base = f"kasa_{norm(mac)}_hub"
+        old = bridged.key if bridged is not None else None
+        key = base if old != base else base + "_ids"
+        if old:
+            row["info"].append("replaces the hub entry already on the bridge "
+                               "(its test entities are removed)")
         for i in row["items"]:
             i["key"] = key
-        row["hub"] = {"key": key, "replace": base if base in have else None,
-                      "name": target["alias"] or "Hub", "host": target["host"],
-                      "mac": target["mac"], "kind": "hub", "id_prefix": "",
+        row["hub"] = {"key": key, "replace": old,
+                      "name": target.get("alias") or parent.get("name_by_user")
+                      or parent.get("name") or "Hub", "host": host,
+                      "mac": mac.lower(), "kind": "hub", "id_prefix": "",
                       "id_map": id_map}
         return row
 
@@ -1208,7 +1220,7 @@ $('#plan').onclick=async()=>{$('#plan').disabled=true;$('#pmsg').textContent='Sc
    <td>${esc(p.title)}<div class="muted">${esc(p.model)} ${esc(p.host)}</div></td>
    <td>${p.items.map(i=>`${esc(i.old_entity_id)}${i.key?` &rarr; ${esc(i.new_label)} <span class="muted">(${esc(i.match)})</span>`:''}`).join('<br>')}</td>
    <td>${p.warnings.map(w=>`<div class="bad">${esc(w)}</div>`).join('')}${(p.checks||[]).map(w=>`<div class="warn">${esc(w)}</div>`).join('')}${(p.info||[]).map(w=>`<div class="muted">${esc(w)}</div>`).join('')}${p.automations.length?`<div class="warn">Device-based automations to edit after: ${p.automations.map(esc).join(', ')}</div>`:''}${done?'<span class="ok">already on bridge</span>':''}</td></tr>`});
-  $('#ptab').innerHTML=h;$('#pmsg').textContent=`${r.plan.length} TP-Link devices (on/off devices and hubs). Read ${r.automations_read} automations/scripts.`;
+  $('#ptab').innerHTML=h;$('#pmsg').textContent=`${r.plan.length} TP-Link devices to move (${r.entries} TP-Link integration entries in HA). Read ${r.automations_read} automations/scripts.`;
   const upd=()=>$('#mig').disabled=!document.querySelector('.mpick:checked');document.querySelectorAll('.mpick').forEach(c=>c.onchange=upd);upd();
  }catch(e){$('#pmsg').textContent='Plan failed: '+e.message}$('#plan').disabled=false};
 $('#mig').onclick=async()=>{const ids=[...document.querySelectorAll('.mpick:checked')].map(c=>c.dataset.e);

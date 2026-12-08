@@ -1,5 +1,5 @@
 name: Kasa MQTT Bridge
-version: "1.10.0"
+version: "1.10.1"
 slug: kasa_mqtt_bridge
 description: Local control of TP-Link Kasa/Tapo devices (incl. TPAP firmware) over MQTT, keeping existing entity IDs
 url: https://github.com/MichaelJohn0613/ha-kasa-mqtt-bridge
