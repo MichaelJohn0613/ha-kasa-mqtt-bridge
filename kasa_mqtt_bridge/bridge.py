@@ -30,7 +30,7 @@ kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
 BASE = "kasa_bridge"
 STATUS = f"{BASE}/status"
-VERSION = "1.10.1"
+VERSION = "1.11.0"
 STORE = "/share/kasa_mqtt_bridge/devices.json"
 OLD_STORE = "/data/devices.json"
 UI_PORT = 8642
@@ -239,6 +239,19 @@ class Conn:
             self.dev = None
 
 
+# Energy readings published per plug/outlet: id (topic + unique_id suffix),
+# python-kasa attribute, name, device_class, unit, state_class, decimals,
+# entity_id suffix (matches the TP-Link integration's names).
+METRICS = [
+    ("power", "current_consumption", "Current consumption", "power", "W",
+     "measurement", 1, "current_consumption"),
+    ("energy_today", "consumption_today", "Today's consumption", "energy", "kWh",
+     "total_increasing", 3, "today_s_consumption"),
+    ("energy_total", "consumption_total", "Total consumption", "energy", "kWh",
+     "total_increasing", 3, "total_consumption"),
+]
+
+
 class Entity:
     def __init__(self, cfg, conn):
         self.cfg = cfg
@@ -252,16 +265,15 @@ class Entity:
         self.online = None
         self.state = None
         self.missing_logged = False
-        self.power_announced = False
-        self.power = None
+        self.announced_metrics = set()
+        self.metric_values = {}
 
     t = property(lambda s: f"{BASE}/{s.key}")
 
-    @property
-    def power_entity_id(self):
+    def metric_entity_id(self, suffix):
         base = (self.entity_id.split(".", 1)[1] if self.entity_id
                 else slug(f"{self.device_name or ''} {self.name}"))
-        return f"sensor.{base}_current_consumption"
+        return f"sensor.{base}_{suffix}"
 
     def _energy(self, t):
         try:
@@ -269,16 +281,15 @@ class Entity:
         except Exception:
             return None
 
-    def power_discovery(self):
+    def metric_discovery(self, mid, label, dc, unit, sc, suffix):
         d = self.discovery()
         for k in ("command_topic", "payload_on", "payload_off", "schema",
                   "brightness", "brightness_scale", "supported_color_modes"):
             d.pop(k, None)
-        d.update(name=("Current consumption" if not self.device_name
-                       else f"{self.name} current consumption"),
-                 unique_id=f"{self.key}_power", state_topic=f"{self.t}/power",
-                 default_entity_id=self.power_entity_id, device_class="power",
-                 unit_of_measurement="W", state_class="measurement")
+        d.update(name=(label if not self.device_name else f"{self.name} {label.lower()}"),
+                 unique_id=f"{self.key}_{mid}", state_topic=f"{self.t}/{mid}",
+                 default_entity_id=self.metric_entity_id(suffix), device_class=dc,
+                 unit_of_measurement=unit, state_class=sc)
         return d
     component = property(lambda s: "light" if s.kind == "light" else "switch")
 
@@ -353,17 +364,25 @@ class Entity:
         self.online, self.state = online, state
         if online:
             em = self._energy(self.target())
-            w = getattr(em, "current_consumption", None) if em is not None else None
-            if w is not None:
-                if not self.power_announced:
+            if em is None:
+                return
+            for mid, attr, label, dc, unit, sc, dec, suffix in METRICS:
+                try:
+                    v = getattr(em, attr, None)
+                except Exception:
+                    v = None
+                if v is None:
+                    continue
+                if mid not in self.announced_metrics:
                     await client.publish(
-                        f"homeassistant/sensor/{self.key}_power/config",
-                        json.dumps(self.power_discovery()), retain=True)
-                    self.power_announced = True
-                w = round(float(w), 1)
-                if force or w != self.power:
-                    await client.publish(f"{self.t}/power", str(w), retain=True)
-                    self.power = w
+                        f"homeassistant/sensor/{self.key}_{mid}/config",
+                        json.dumps(self.metric_discovery(mid, label, dc, unit, sc, suffix)),
+                        retain=True)
+                    self.announced_metrics.add(mid)
+                v = round(float(v), dec)
+                if force or v != self.metric_values.get(mid):
+                    await client.publish(f"{self.t}/{mid}", str(v), retain=True)
+                    self.metric_values[mid] = v
 
     async def command(self, client, payload):
         # Up to 3 attempts, reconnecting in between: a missed OFF (dosing pump,
@@ -605,9 +624,10 @@ class Bridge:
                 continue
             await client.publish(f"homeassistant/{e['component']}/{e['key']}/config",
                                  "", retain=True)
-            await client.publish(f"homeassistant/sensor/{e['key']}_power/config",
-                                 "", retain=True)
-            for sub in ("state", "availability", "power"):
+            for m in METRICS:
+                await client.publish(f"homeassistant/sensor/{e['key']}_{m[0]}/config",
+                                     "", retain=True)
+            for sub in ("state", "availability") + tuple(m[0] for m in METRICS):
                 await client.publish(f"{BASE}/{e['key']}/{sub}", "", retain=True)
         self.removed = []
         for e in self.entities:
@@ -616,6 +636,7 @@ class Bridge:
                 continue
             await client.publish(f"homeassistant/{e.component}/{e.key}/config",
                                  json.dumps(e.discovery()), retain=True)
+            e.announced_metrics = set()
         await client.publish(STATUS, "online", retain=True)
         for c in self.conns.values():
             await c.update(force=True)
