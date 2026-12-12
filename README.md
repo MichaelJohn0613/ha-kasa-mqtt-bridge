@@ -31,7 +31,7 @@ integration catches up.
 |---|---|
 | Plugs, wall switches | Switch, plus power and today's/total energy where measured |
 | Power strips | One switch per outlet, with energy where measured |
-| Dimmers, bulbs, light strips | Light with brightness |
+| Dimmers, bulbs, light strips | Light with brightness, plus colour and white temperature on colour bulbs |
 | Tapo hubs (e.g. H100) | The hub's motion, contact, water-leak, temperature, humidity and battery sensors |
 
 Local only: the bridge talks to devices on your network. Your TP-Link account

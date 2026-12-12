@@ -34,7 +34,7 @@ kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
 BASE = "kasa_bridge"
 STATUS = f"{BASE}/status"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 STORE = "/data/devices.json"
 # Where 1.9.0-1.11.x kept the list (so it could be carried over from the
 # earlier local app). Read once to migrate; never written or deleted, so it
@@ -309,6 +309,10 @@ class Entity:
         self.missing_logged = False
         self.announced_metrics = set()
         self.metric_values = {}
+        # What this light can do beyond brightness, learned from the device:
+        # (has_colour, (min_kelvin, max_kelvin) or None). None until known.
+        self.caps = None
+        self.announced_caps = None
 
     t = property(lambda s: f"{BASE}/{s.key}")
 
@@ -326,7 +330,8 @@ class Entity:
     def metric_discovery(self, mid, label, dc, unit, sc, suffix):
         d = self.discovery()
         for k in ("command_topic", "payload_on", "payload_off", "schema",
-                  "brightness", "brightness_scale", "supported_color_modes"):
+                  "brightness", "brightness_scale", "supported_color_modes",
+                  "color_temp_kelvin", "min_kelvin", "max_kelvin"):
             d.pop(k, None)
         d.update(name=(label if not self.device_name else f"{self.name} {label.lower()}"),
                  unique_id=f"{self.key}_{mid}", state_topic=f"{self.t}/{mid}",
@@ -356,8 +361,12 @@ class Entity:
         if self.entity_id:
             d["default_entity_id"] = self.entity_id
         if self.kind == "light":
-            d.update(schema="json", brightness=True, brightness_scale=100,
-                     supported_color_modes=["brightness"])
+            d.update(schema="json", brightness=True, brightness_scale=100)
+            colour, ct = self.caps or (False, None)
+            modes = (["hs"] if colour else []) + (["color_temp"] if ct else [])
+            d["supported_color_modes"] = modes or ["brightness"]
+            if ct:
+                d.update(color_temp_kelvin=True, min_kelvin=ct[0], max_kelvin=ct[1])
         else:
             d.update(payload_on="ON", payload_off="OFF")
         return d
@@ -384,6 +393,25 @@ class Entity:
         except Exception:
             return None
 
+    @staticmethod
+    def light_caps(lm):
+        """(has_colour, (min_kelvin, max_kelvin) or None) for a light module."""
+        if lm is None:
+            return (False, None)
+        try:
+            colour = bool(lm.has_feature("hsv"))
+        except Exception:
+            colour = False
+        ct = None
+        try:
+            f = lm.get_feature("color_temp") if lm.has_feature("color_temp") else None
+            lo, hi = int(f.minimum_value or 0), int(f.maximum_value or 0)
+            if 0 < lo < hi:
+                ct = (lo, hi)
+        except Exception:
+            ct = None
+        return (colour, ct)
+
     def read(self):
         t = self.target()
         if t is None:
@@ -391,13 +419,39 @@ class Entity:
         if self.kind == "light":
             st = {"state": "ON" if t.is_on else "OFF"}
             lm = self._light(t)
+            self.caps = self.light_caps(lm)
             if lm is not None and getattr(lm, "brightness", None) is not None:
                 st["brightness"] = lm.brightness
+            colour, ct = self.caps
+            try:
+                temp = int(lm.color_temp) if ct else 0
+            except Exception:
+                temp = 0
+            # Tapo/Kasa colour bulbs report a colour temperature of 0 while
+            # showing a colour, and a real temperature while in white mode.
+            if ct and (temp > 0 or not colour):
+                st["color_mode"] = "color_temp"
+                st["color_temp"] = min(max(temp, ct[0]), ct[1])
+            elif colour:
+                try:
+                    hsv = lm.hsv
+                    st["color_mode"] = "hs"
+                    st["color"] = {"h": hsv.hue, "s": hsv.saturation}
+                except Exception:
+                    pass
+            elif "brightness" in st:
+                st["color_mode"] = "brightness"
             return True, json.dumps(st)
         return True, "ON" if t.is_on else "OFF"
 
     async def publish(self, client, force=False):
         online, state = self.read() if self.conn.online else (False, self.state)
+        if online and self.kind == "light" and self.caps != self.announced_caps:
+            # First read, or the bulb changed what it can do: tell HA which
+            # colour modes it has (re-announcing keeps the entity and its ID).
+            await client.publish(f"homeassistant/{self.component}/{self.key}/config",
+                                 json.dumps(self.discovery()), retain=True)
+            self.announced_caps = self.caps
         if force or online != self.online:
             await client.publish(f"{self.t}/availability",
                                  "online" if online else "offline", retain=True)
@@ -426,6 +480,31 @@ class Entity:
                     await client.publish(f"{self.t}/{mid}", str(v), retain=True)
                     self.metric_values[mid] = v
 
+    async def light_command(self, t, cmd):
+        """Apply one Home Assistant JSON light command to a device."""
+        lm = self._light(t)
+        if cmd.get("state") == "OFF":
+            await t.turn_off()
+            return
+        colour, ct = self.caps if self.caps else self.light_caps(lm)
+        bri = int(cmd["brightness"]) if "brightness" in cmd else None
+        changed = False
+        if lm is not None and colour and isinstance(cmd.get("color"), dict) \
+                and "h" in cmd["color"] and "s" in cmd["color"]:
+            h = int(round(float(cmd["color"]["h"]))) % 360
+            sat = min(max(int(round(float(cmd["color"]["s"]))), 0), 100)
+            await lm.set_hsv(h, sat, bri)
+            changed = True
+        elif lm is not None and ct and "color_temp" in cmd:
+            k = min(max(int(round(float(cmd["color_temp"]))), ct[0]), ct[1])
+            await lm.set_color_temp(k, brightness=bri)
+            changed = True
+        elif bri is not None and lm is not None:
+            await lm.set_brightness(bri)
+            changed = True
+        if not t.is_on or not changed:
+            await t.turn_on()
+
     async def command(self, client, payload):
         # Up to 3 attempts, reconnecting in between: a missed OFF (dosing pump,
         # toaster) matters more than a slightly late one.
@@ -443,15 +522,7 @@ class Entity:
                         if t is None:
                             break
                         if self.kind == "light":
-                            cmd = json.loads(payload)
-                            lm = self._light(t)
-                            if cmd.get("state") == "OFF":
-                                await t.turn_off()
-                            else:
-                                if "brightness" in cmd and lm is not None:
-                                    await lm.set_brightness(int(cmd["brightness"]))
-                                if not t.is_on or "brightness" not in cmd:
-                                    await t.turn_on()
+                            await self.light_command(t, json.loads(payload))
                         elif payload == "ON":
                             await t.turn_on()
                         elif payload == "OFF":

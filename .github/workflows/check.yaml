@@ -51,5 +51,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - run: pip install aiohttp pytest
+      - name: Install the pinned python-kasa and its device simulator
+        run: |
+          SHA=8aa83923ee875a3b7e71c50e614af4f4b1ef7ba8
+          pip install aiohttp pytest pytest-asyncio pytest-mock pytest-freezer \
+            voluptuous toml aiomqtt==2.5.1 pyyaml==6.0.3 \
+            "https://github.com/ZeliardM/python-kasa/archive/$SHA.zip"
+          git init -q /tmp/kasa-src
+          git -C /tmp/kasa-src fetch -q --depth 1 https://github.com/ZeliardM/python-kasa $SHA
+          git -C /tmp/kasa-src checkout -q FETCH_HEAD
       - run: pytest -q tests
+        env:
+          KASA_SRC: /tmp/kasa-src

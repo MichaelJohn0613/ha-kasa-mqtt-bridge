@@ -63,7 +63,7 @@ need re-picking the device afterwards, as they did after migrating.
 |---|---|
 | Plug, wall switch | Switch, plus power, today's and total energy where the device measures it |
 | Power strip | One switch per outlet (with energy where measured) |
-| Dimmer, bulb | Light with brightness |
+| Dimmer, bulb, light strip | Light with brightness; colour bulbs also get colour and white temperature |
 | Tapo hub | Its motion, contact and other sensors |
 
 ## Options

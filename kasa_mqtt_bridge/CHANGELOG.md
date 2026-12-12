@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0
+
+- **Colour bulbs**: Tapo and Kasa colour bulbs and light strips (e.g. L530,
+  L535, L900, KL125, KL130) now have colour and white colour temperature in
+  Home Assistant, not just brightness. Dimmers and white-only bulbs are
+  unchanged.
+
 ## 2.0.0 - first public release
 
 Local control of TP-Link Kasa and Tapo devices over MQTT, including devices
