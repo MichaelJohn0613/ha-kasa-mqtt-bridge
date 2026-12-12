@@ -32,9 +32,14 @@ import return_to_tplink as rtt
 
 kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
-BASE = "kasa_bridge"
+VERSION = "2.1.0-dev.2"
+# A development build must never touch the regular app's devices: it uses
+# its own MQTT topics, its own entity unique IDs and never imports a device
+# list, so both can run side by side.
+DEV = "dev" in VERSION
+BASE = "kasa_bridge_dev" if DEV else "kasa_bridge"
+KEY = "kasadev_" if DEV else "kasa_"     # prefix of every device key / unique ID
 STATUS = f"{BASE}/status"
-VERSION = "2.1.0-dev.1"
 STORE = "/data/devices.json"
 # Where 1.9.0-1.11.x kept the list (so it could be carried over from the
 # earlier local app). Read once to migrate; never written or deleted, so it
@@ -58,7 +63,7 @@ def migrate_store():
     Copies when /data has no list, or has an older one (left over from before
     the move to /share). The /share file is never changed.
     """
-    if os.path.exists(MIGRATED) or not os.path.exists(LEGACY_STORE):
+    if DEV or os.path.exists(MIGRATED) or not os.path.exists(LEGACY_STORE):
         return
     if (not os.path.exists(STORE)
             or os.path.getmtime(LEGACY_STORE) > os.path.getmtime(STORE)):
@@ -78,9 +83,20 @@ def migrate_store():
 def load_store():
     try:
         with open(STORE) as f:
-            return json.load(f)
+            items = json.load(f)
     except FileNotFoundError:
         return []
+    if DEV:
+        # A development build only ever handles devices it added itself
+        # (keys starting with its own prefix). Anything else - e.g. a list
+        # copied from the regular app - belongs to the regular app: leave it
+        # alone, so it's never announced or removed from here.
+        foreign = [d for d in items if not str(d.get("key", "")).startswith(KEY)]
+        if foreign:
+            log.warning("development build: ignoring %d device(s) that belong to "
+                        "the regular app", len(foreign))
+        items = [d for d in items if str(d.get("key", "")).startswith(KEY)]
+    return items
 
 
 def save_store(items):
@@ -888,7 +904,7 @@ class Bridge:
                 existing = configured.get((ip, ""))
                 found[ip] = {"host": ip, "alias": dev.alias or "", "model": dev.model,
                              "mac": mac, "rows": [{
-                                 "key": f"kasa_{norm(mac)}_hub", "child": None,
+                                 "key": f"{KEY}{norm(mac)}_hub", "child": None,
                                  "child_id": None, "kind": "hub",
                                  "label": f"{len(dev.children or [])} paired sensors",
                                  "suggested": "test_", "in_bridge": existing is not None,
@@ -907,7 +923,7 @@ class Bridge:
             targets = [(None, dev.alias, None)] if not outlets else \
                 [(c.alias, c.alias, getattr(c, "device_id", None)) for c in outlets]
             for child, label, child_id in targets:
-                key = f"kasa_{norm(mac)}" + (f"_{slug(child)}" if child else "")
+                key = f"{KEY}{norm(mac)}" + (f"_{slug(child)}" if child else "")
                 kind = "light" if (dimmer and not child) else "switch"
                 suggested = f"{kind}." + (slug(f"{dev.alias or ''} {child}") if child
                                           else slug(dev.alias or dev.model))
@@ -1112,7 +1128,7 @@ class Bridge:
         if skipped:
             row["info"].append(f"{skipped} other entities (signal, RSSI, hub "
                                "controls...) are not carried over")
-        base = f"kasa_{norm(mac)}_hub"
+        base = f"{KEY}{norm(mac)}_hub"
         old = bridged.key if bridged is not None else None
         key = base if old != base else base + "_ids"
         if old:

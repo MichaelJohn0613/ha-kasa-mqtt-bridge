@@ -109,8 +109,10 @@ it's tested. To try a development build, add
 it installs as a separate app with its own device list. It's labelled so you
 can't mix the two up: it's called **Kasa MQTT Bridge (dev)**, has a version
 like `2.1.0-dev.1`, shows a flask icon and **Kasa Bridge (dev)** in the
-sidebar, and its page has an orange "development build" banner. Only add
-devices to it that the regular app doesn't control.
+sidebar, and its page has an orange "development build" banner. It's also kept
+apart from the regular app: it uses its own MQTT topics and entity IDs and
+starts with an empty device list, so it can't affect the regular app's
+devices. Only add devices to it that the regular app doesn't control.
 
 ## License
 
