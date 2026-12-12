@@ -8,7 +8,7 @@ RUN pip install --no-cache-dir \
     "https://github.com/ZeliardM/python-kasa/archive/8aa83923ee875a3b7e71c50e614af4f4b1ef7ba8.zip" \
     aiomqtt==2.5.1 pyyaml==6.0.3
 
-COPY bridge.py return_to_tplink.py /
+COPY bridge.py return_to_tplink.py families.py /
 # Run the bridge directly, as before, instead of under the image's S6 init:
 # S6 does not hand the container's environment (SUPERVISOR_TOKEN) to CMD.
 ENTRYPOINT []

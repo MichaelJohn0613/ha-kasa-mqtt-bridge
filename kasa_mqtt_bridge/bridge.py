@@ -28,11 +28,12 @@ from kasa import (Credentials, Device, DeviceType, Discover, Module,
                   UnsupportedDeviceError)
 from kasa.iot import IotDevice
 
+import families as fam
 import return_to_tplink as rtt
 
 kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
-VERSION = "2.1.0-dev.3"
+VERSION = "2.1.0-dev.4"
 # A development build must never touch the regular app's devices: it uses
 # its own MQTT topics, its own entity unique IDs and never imports a device
 # list, so both can run side by side.
@@ -49,7 +50,26 @@ MIGRATED = "/data/.store_migrated"
 UI_PORT = 8642
 INGRESS_IP = "172.30.32.2"
 SUPPORTED = {DeviceType.Plug, DeviceType.Strip, DeviceType.WallSwitch,
-             DeviceType.Dimmer, DeviceType.Bulb, DeviceType.LightStrip}
+             DeviceType.Dimmer, DeviceType.Bulb, DeviceType.LightStrip,
+             DeviceType.Fan, DeviceType.Vacuum}
+
+
+def parse_set_topic(topic):
+    """'<base>/<key>/set' or '<base>/<key>/<sub>/set' -> (key, sub or ""),
+    else None."""
+    if not topic.startswith(f"{BASE}/") or not topic.endswith("/set"):
+        return None
+    parts = topic[len(BASE) + 1:-4].split("/")
+    if len(parts) == 1 and parts[0]:
+        return parts[0], ""
+    if len(parts) == 2 and all(parts):
+        return parts[0], parts[1]
+    return None
+
+
+def component_of(kind):
+    """HA platform for a bridge device kind."""
+    return {"light": "light", "fan": "fan", "vacuum": "vacuum"}.get(kind, "switch")
 
 
 def load_options():
@@ -341,6 +361,7 @@ class Entity:
         self.key = cfg["key"]
         self.name = cfg["name"]
         self.child = cfg.get("child")
+        self.child_id = cfg.get("child_id")
         self.kind = cfg.get("kind", "switch")
         self.entity_id = cfg.get("entity_id")
         self.device_name = cfg.get("device")
@@ -354,6 +375,9 @@ class Entity:
         # (has_colour, (min_kelvin, max_kelvin) or None). None until known.
         self.caps = None
         self.announced_caps = None
+        self.vacuum_speeds = None      # fan speed names, learned from the vacuum
+        self.announced_extras = set()
+        self.extra_values = {}
 
     t = property(lambda s: f"{BASE}/{s.key}")
 
@@ -368,20 +392,8 @@ class Entity:
         except Exception:
             return None
 
-    def metric_discovery(self, mid, label, dc, unit, sc, suffix):
-        d = self.discovery()
-        for k in ("command_topic", "payload_on", "payload_off", "schema",
-                  "brightness", "brightness_scale", "supported_color_modes",
-                  "color_temp_kelvin", "min_kelvin", "max_kelvin"):
-            d.pop(k, None)
-        d.update(name=(label if not self.device_name else f"{self.name} {label.lower()}"),
-                 unique_id=f"{self.key}_{mid}", state_topic=f"{self.t}/{mid}",
-                 default_entity_id=self.metric_entity_id(suffix), device_class=dc,
-                 unit_of_measurement=unit, state_class=sc)
-        return d
-    component = property(lambda s: "light" if s.kind == "light" else "switch")
-
-    def discovery(self):
+    def base_discovery(self):
+        """Name, device and availability shared by every entity of this device."""
         if self.device_name:   # several entities share one HA device (strip)
             device = {"identifiers": [f"{BASE}_{norm(self.device_name)}"],
                       "name": self.device_name}
@@ -390,15 +402,38 @@ class Entity:
             device = {"identifiers": [self.key], "name": self.name}
             name = None
         device.update(manufacturer="TP-Link", model="Kasa Smart Device")
-        d = {
-            "name": name,
-            "unique_id": self.key,
-            "state_topic": f"{self.t}/state",
-            "command_topic": f"{self.t}/set",
-            "availability": [{"topic": STATUS}, {"topic": f"{self.t}/availability"}],
-            "availability_mode": "all",
-            "device": device,
-        }
+        return {"name": name, "device": device, "availability_mode": "all",
+                "availability": [{"topic": STATUS}, {"topic": f"{self.t}/availability"}]}
+
+    def metric_discovery(self, mid, label, dc, unit, sc, suffix):
+        d = self.base_discovery()
+        d.update(name=(label if not self.device_name else f"{self.name} {label.lower()}"),
+                 unique_id=f"{self.key}_{mid}", state_topic=f"{self.t}/{mid}",
+                 default_entity_id=self.metric_entity_id(suffix), device_class=dc,
+                 unit_of_measurement=unit, state_class=sc)
+        return d
+
+    def extra_discovery(self, mid, comp, dc, unit, label, category):
+        d = self.base_discovery()
+        d.update(name=(label if not self.device_name else f"{self.name} {label.lower()}"),
+                 unique_id=f"{self.key}_{mid}", state_topic=f"{self.t}/{mid}",
+                 default_entity_id=f"{comp}.{self.metric_entity_id(mid).split('.', 1)[1]}")
+        if dc:
+            d["device_class"] = dc
+        if unit:
+            d.update(unit_of_measurement=unit, state_class="measurement")
+        if category:
+            d["entity_category"] = category
+        if comp == "binary_sensor":
+            d.update(payload_on="ON", payload_off="OFF")
+        return d
+
+    component = property(lambda s: component_of(s.kind))
+
+    def discovery(self):
+        d = self.base_discovery()
+        d.update(unique_id=self.key, state_topic=f"{self.t}/state",
+                 command_topic=f"{self.t}/set")
         if self.entity_id:
             d["default_entity_id"] = self.entity_id
         if self.kind == "light":
@@ -408,6 +443,16 @@ class Entity:
             d["supported_color_modes"] = modes or ["brightness"]
             if ct:
                 d.update(color_temp_kelvin=True, min_kelvin=ct[0], max_kelvin=ct[1])
+        elif self.kind == "fan":
+            d.update(payload_on="ON", payload_off="OFF",
+                     percentage_state_topic=f"{self.t}/speed",
+                     percentage_command_topic=f"{self.t}/speed/set",
+                     speed_range_min=fam.FAN_SPEEDS[0], speed_range_max=fam.FAN_SPEEDS[1])
+        elif self.kind == "vacuum":
+            d.pop("name", None)
+            d.update(name=None, supported_features=fam.VACUUM_FEATURES,
+                     set_fan_speed_topic=f"{self.t}/fan_speed/set",
+                     fan_speed_list=self.vacuum_speeds or [])
         else:
             d.update(payload_on="ON", payload_off="OFF")
         return d
@@ -418,6 +463,10 @@ class Entity:
             return None
         if not self.child:
             return dev
+        if self.child_id:
+            for c in dev.children:
+                if getattr(c, "device_id", None) == self.child_id:
+                    return c
         for c in dev.children:
             if norm(c.alias) == norm(self.child):
                 return c
@@ -483,10 +532,21 @@ class Entity:
             elif "brightness" in st:
                 st["color_mode"] = "brightness"
             return True, json.dumps(st)
+        if self.kind == "vacuum":
+            self.vacuum_speeds = fam.vacuum_speeds(t)
+            state, speed, _ = fam.vacuum_status(t)
+            st = {"state": state}
+            if speed:
+                st["fan_speed"] = speed
+            return True, json.dumps(st)
         return True, "ON" if t.is_on else "OFF"
 
     async def publish(self, client, force=False):
         online, state = self.read() if self.conn.online else (False, self.state)
+        if online and self.kind == "vacuum" and self.vacuum_speeds != self.announced_caps:
+            await client.publish(f"homeassistant/{self.component}/{self.key}/config",
+                                 json.dumps(self.discovery()), retain=True)
+            self.announced_caps = self.vacuum_speeds
         if online and self.kind == "light" and self.caps != self.announced_caps:
             # First read, or the bulb changed what it can do: tell HA which
             # colour modes it has (re-announcing keeps the entity and its ID).
@@ -500,6 +560,7 @@ class Entity:
             await client.publish(f"{self.t}/state", state, retain=True)
         self.online, self.state = online, state
         if online:
+            await self.publish_extras(client, force)
             em = self._energy(self.target())
             if em is None:
                 return
@@ -520,6 +581,61 @@ class Entity:
                 if force or v != self.metric_values.get(mid):
                     await client.publish(f"{self.t}/{mid}", str(v), retain=True)
                     self.metric_values[mid] = v
+
+    async def publish_extras(self, client, force):
+        """Fan speed, plus motion / ambient light / battery where the device
+        has them - each announced the first time it's seen."""
+        t = self.target()
+        if t is None:
+            return
+        values = {}
+        if self.kind == "fan":
+            values["speed"] = (None, str(fam.fan_level(t)))
+        for fid, mid, comp, dc, unit, label, cat in fam.EXTRAS:
+            v = fam.feature_value(t, fid)
+            if v is None:
+                continue
+            if mid not in self.announced_extras:
+                await client.publish(f"homeassistant/{comp}/{self.key}_{mid}/config",
+                                     json.dumps(self.extra_discovery(mid, comp, dc, unit,
+                                                                     label, cat)), retain=True)
+                self.announced_extras.add(mid)
+            values[mid] = (comp, ("ON" if v else "OFF") if comp == "binary_sensor"
+                           else str(round(v, 1) if isinstance(v, float) else v))
+        for mid, (_, val) in values.items():
+            if force or self.extra_values.get(mid) != val:
+                await client.publish(f"{self.t}/{mid}", val, retain=True)
+                self.extra_values[mid] = val
+
+    async def sub_command(self, t, sub, payload):
+        """Commands on a second topic: fan speed, vacuum fan speed."""
+        if self.kind == "fan" and sub == "speed":
+            level = round(float(payload))
+            m = fam.module(t, "Fan")
+            if level <= 0:
+                await t.turn_off()
+            elif m is not None:
+                await m.set_fan_speed_level(min(max(level, fam.FAN_SPEEDS[0]),
+                                                fam.FAN_SPEEDS[1]))
+        elif self.kind == "vacuum" and sub == "fan_speed":
+            m = fam.module(t, "Clean")
+            if m is not None:
+                await m.set_fan_speed_preset(payload)
+
+    async def vacuum_command(self, t, payload):
+        m = fam.module(t, "Clean")
+        if m is None:
+            return
+        if payload == "start":
+            await m.start()
+        elif payload in ("pause", "stop"):
+            await m.pause()
+        elif payload == "return_to_base":
+            await m.return_home()
+        elif payload == "locate":
+            f = t.features.get("locate")
+            if f is not None:
+                await f.set_value(None)
 
     async def light_command(self, t, cmd):
         """Apply one Home Assistant JSON light command to a device."""
@@ -546,7 +662,7 @@ class Entity:
         if not t.is_on or not changed:
             await t.turn_on()
 
-    async def command(self, client, payload):
+    async def command(self, client, payload, sub=None):
         # Up to 3 attempts, reconnecting in between: a missed OFF (dosing pump,
         # toaster) matters more than a slightly late one.
         for attempt in range(1, 4):
@@ -562,8 +678,12 @@ class Entity:
                         t = self.target()
                         if t is None:
                             break
-                        if self.kind == "light":
+                        if sub:
+                            await self.sub_command(t, sub, payload)
+                        elif self.kind == "light":
                             await self.light_command(t, json.loads(payload))
+                        elif self.kind == "vacuum":
+                            await self.vacuum_command(t, payload)
                         elif payload == "ON":
                             await t.turn_on()
                         elif payload == "OFF":
@@ -630,8 +750,134 @@ class HubEntry:
         self.state = None
         self.values = {}
         self.announced = set()
+        self.retained = set()       # state topics published (cleared on removal)
+        self.last_log = {}          # button: newest trigger-log id seen
+        self.event_types = {}       # button: event types announced so far
 
     t = property(lambda s: f"{BASE}/{s.key}")
+
+    def _cid(self, c):
+        return norm(getattr(c, "device_id", None) or c.alias)
+
+    def _device(self, c):
+        return {"identifiers": [f"{BASE}_child_{self._cid(c)}"],
+                "name": (f"[{self.prefix.strip('_')}] " if self.prefix else "") + c.alias,
+                "manufacturer": "TP-Link",
+                "model": getattr(c, "model", None) or "Hub device"}
+
+    def _avail(self):
+        return {"availability": [{"topic": STATUS}, {"topic": f"{self.t}/availability"}],
+                "availability_mode": "all"}
+
+    def controls(self):
+        """Things paired to the hub that are more than sensors: radiator
+        valves (climate), hub switches (switch) and buttons (event)."""
+        dev = self.conn.dev
+        out = []
+        for c in (dev.children or []) if dev is not None else []:
+            cid = self._cid(c)
+            base = {"child": c, "cid": cid, "alias": c.alias}
+            if fam.is_thermostat(c):
+                out.append(dict(base, kind="climate", key=f"{self.key}_{cid}_climate"))
+            elif fam.is_hub_switch(c):
+                out.append(dict(base, kind="switch", key=f"{self.key}_{cid}_switch"))
+            if fam.is_button(c):
+                out.append(dict(base, kind="event", key=f"{self.key}_{cid}_event"))
+        return out
+
+    def control_discovery(self, ctl):
+        k, c = ctl["key"], ctl["child"]
+        tp = f"{BASE}/{k}"
+        d = {"name": None, "unique_id": k, "device": self._device(c), **self._avail(),
+             "default_entity_id": f"{ctl['kind']}.{self.prefix}{slug(c.alias)}"}
+        if ctl["kind"] == "climate":
+            st = fam.thermostat_state(c)
+            d.update(modes=["off", "heat"], mode_state_topic=f"{tp}/mode",
+                     mode_command_topic=f"{tp}/mode/set",
+                     temperature_state_topic=f"{tp}/target",
+                     temperature_command_topic=f"{tp}/target/set",
+                     current_temperature_topic=f"{tp}/current",
+                     action_topic=f"{tp}/action", temperature_unit=st["unit"],
+                     min_temp=st["min"], max_temp=st["max"], temp_step=0.5,
+                     precision=0.1)
+        elif ctl["kind"] == "switch":
+            d.update(state_topic=f"{tp}/state", command_topic=f"{tp}/set",
+                     payload_on="ON", payload_off="OFF")
+        else:
+            types = sorted(self.event_types.get(ctl["cid"], set()) |
+                           {"singleClick", "doubleClick"})
+            d.update(name="Button", state_topic=f"{tp}/state", event_types=types,
+                     device_class="button")
+        return d
+
+    def control_states(self, ctl):
+        """Retained state topics -> value for a control (events excluded)."""
+        k, c = ctl["key"], ctl["child"]
+        tp = f"{BASE}/{k}"
+        if ctl["kind"] == "climate":
+            st = fam.thermostat_state(c)
+            out = {f"{tp}/mode": st["mode"]}
+            for name in ("target", "current", "action"):
+                if name in st:
+                    out[f"{tp}/{name}"] = str(st[name])
+            return out
+        if ctl["kind"] == "switch":
+            return {f"{tp}/state": "ON" if c.is_on else "OFF"}
+        return {}
+
+    async def poll_button(self, client, ctl, force):
+        """Publish button presses newer than the last one seen. The first
+        read only remembers where the log is, so old presses never fire."""
+        c, cid = ctl["child"], ctl["cid"]
+        m = fam.module(c, "TriggerLogs")
+        if m is None:
+            return
+        try:
+            async with self.conn.lock:
+                res = await m.call("get_trigger_logs", {"start_id": 0})
+        except Exception as ex:
+            log.debug("%s: trigger log: %s", c.alias, ex)
+            return
+        data = res.get("get_trigger_logs", res) if isinstance(res, dict) else {}
+        logs = sorted(data.get("logs") or [], key=lambda x: x.get("id", 0))
+        newest = max((x.get("id", 0) for x in logs), default=0)
+        if cid not in self.last_log:
+            self.last_log[cid] = newest
+            return
+        fresh = [x for x in logs if x.get("id", 0) > self.last_log[cid]]
+        self.last_log[cid] = max(newest, self.last_log[cid])
+        for x in fresh:
+            ev = str(x.get("event") or "press")
+            known = self.event_types.setdefault(cid, set())
+            if ev not in known and ev not in ("singleClick", "doubleClick"):
+                known.add(ev)      # a new kind of press: tell HA it exists first
+                await client.publish(f"homeassistant/event/{ctl['key']}/config",
+                                     json.dumps(self.control_discovery(ctl)), retain=True)
+            await client.publish(f"{BASE}/{ctl['key']}/state",
+                                 json.dumps({"event_type": ev}), retain=False)
+
+    async def child_command(self, client, key, sub, payload):
+        ctl = next((x for x in self.controls() if x["key"] == key), None)
+        if ctl is None:
+            log.warning("%s: no paired device for %s", self.name, key)
+            return
+        c = ctl["child"]
+        try:
+            async with self.conn.lock:
+                if ctl["kind"] == "switch":
+                    await (c.turn_on() if payload == "ON" else c.turn_off())
+                elif ctl["kind"] == "climate":
+                    m = fam.module(c, "Thermostat")
+                    if sub == "mode":
+                        await m.set_state(payload == "heat")
+                    elif sub == "target":
+                        st = fam.thermostat_state(c)
+                        t = min(max(float(payload), st["min"]), st["max"])
+                        await m.set_target_temperature(t)
+        except Exception as ex:
+            log.warning("%s: command %s %s failed: %s", c.alias, sub or "", payload, ex)
+        await self.conn.update(force=True)
+        await self.publish(client, force=True)
 
     def sensors(self):
         dev = self.conn.dev
@@ -665,8 +911,9 @@ class HubEntry:
         return out
 
     def topics(self):
-        return list(self.announced) + [f"{BASE}/{k.split('/')[2]}/state"
-                                        for k in self.announced] + [f"{self.t}/availability"]
+        return (list(self.announced) + [f"{BASE}/{k.split('/')[2]}/state"
+                                        for k in self.announced]
+                + sorted(self.retained) + [f"{self.t}/availability"])
 
     async def publish(self, client, force=False):
         online = bool(self.conn.online)
@@ -708,6 +955,26 @@ class HubEntry:
             if force_this or self.values.get(stopic) != s["val"]:
                 await client.publish(stopic, s["val"], retain=True)
                 self.values[stopic] = s["val"]
+        for ctl in self.controls():
+            dtopic = f"homeassistant/{ctl['kind']}/{ctl['key']}/config"
+            fresh = dtopic not in self.announced
+            if fresh:
+                await client.publish(dtopic, json.dumps(self.control_discovery(ctl)),
+                                     retain=True)
+                self.announced.add(dtopic)
+            if ctl["kind"] == "event":
+                await self.poll_button(client, ctl, force)
+                continue
+            try:
+                states = self.control_states(ctl)
+            except Exception as ex:
+                log.debug("%s: %s", ctl["alias"], ex)
+                continue
+            for topic, val in states.items():
+                if fresh or force or self.values.get(topic) != val:
+                    await client.publish(topic, val, retain=True)
+                    self.values[topic] = val
+                    self.retained.add(topic)
 
 
 async def safe_publish(e, client, force=False):
@@ -806,7 +1073,11 @@ class Bridge:
             for m in METRICS:
                 await client.publish(f"homeassistant/sensor/{e['key']}_{m[0]}/config",
                                      "", retain=True)
-            for sub in ("state", "availability") + tuple(m[0] for m in METRICS):
+            for fid, mid, comp, *_ in fam.EXTRAS:
+                await client.publish(f"homeassistant/{comp}/{e['key']}_{mid}/config",
+                                     "", retain=True)
+            for sub in (("state", "availability") + tuple(m[0] for m in METRICS)
+                        + fam.EXTRA_IDS + fam.SUB_TOPICS):
                 await client.publish(f"{BASE}/{e['key']}/{sub}", "", retain=True)
         self.removed = []
         for e in self.entities:
@@ -816,6 +1087,7 @@ class Bridge:
             await client.publish(f"homeassistant/{e.component}/{e.key}/config",
                                  json.dumps(e.discovery()), retain=True)
             e.announced_metrics = set()
+            e.announced_extras = set()
         await client.publish(STATUS, "online", retain=True)
         for c in self.conns.values():
             await c.update(force=True)
@@ -833,6 +1105,7 @@ class Bridge:
     async def session(self, client):
         """One MQTT session; returns when a reload is requested."""
         await client.subscribe(f"{BASE}/+/set")
+        await client.subscribe(f"{BASE}/+/+/set")
         await client.subscribe("homeassistant/status")
         while True:
             self.reload.clear()
@@ -840,8 +1113,8 @@ class Bridge:
                 await c.close()
             self.stale_conns = []
             await self.announce(client)
-            by_cmd = {f"{e.t}/set": e for e in self.entities
-                      if not getattr(e, "is_hub", False)}
+            by_key = {e.key: e for e in self.entities if not getattr(e, "is_hub", False)}
+            hubs = [e for e in self.entities if getattr(e, "is_hub", False)]
             pollers = [asyncio.create_task(self.poll(c, client))
                        for c in self.conns.values()]
 
@@ -850,9 +1123,19 @@ class Bridge:
                     topic, payload = str(msg.topic), msg.payload.decode()
                     if topic == "homeassistant/status" and payload == "online":
                         await self.announce(client)
-                    elif topic in by_cmd:
-                        log.info("%s -> %s", by_cmd[topic].name, payload)
-                        asyncio.create_task(by_cmd[topic].command(client, payload))
+                    elif (parsed := parse_set_topic(topic)) is not None:
+                        key, sub = parsed
+                        if key in by_key:
+                            log.info("%s -> %s %s", by_key[key].name, sub, payload)
+                            asyncio.create_task(
+                                by_key[key].command(client, payload, sub or None))
+                        else:
+                            hub = next((h for h in hubs if key.startswith(h.key + "_")),
+                                       None)
+                            if hub is not None:
+                                log.info("%s -> %s %s %s", hub.name, key, sub, payload)
+                                asyncio.create_task(
+                                    hub.child_command(client, key, sub or None, payload))
 
             listener = asyncio.create_task(listen())
             waiter = asyncio.create_task(self.reload.wait())
@@ -871,7 +1154,7 @@ class Bridge:
                 m = mqtt_settings(self.opts)
                 async with aiomqtt.Client(
                         m["host"], m["port"], username=m["username"],
-                        password=m["password"], identifier="kasa-mqtt-bridge",
+                        password=m["password"], identifier=BASE.replace("_", "-"),
                         will=aiomqtt.Will(STATUS, "offline", retain=True)) as client:
                     log.info("MQTT connected to %s:%s", m["host"], m["port"])
                     await self.session(client)
@@ -948,17 +1231,33 @@ class Bridge:
                              "mac": mac, "rows": [],
                              "note": f"{dev.device_type.name} - not an on/off device"}
                 return
-            dimmer = Module.Light in dev.modules
+            # Parts with their own on/off: strip outlets, or a KS240's fan
+            # and light. Otherwise the device itself is the one entity.
             outlets = [c for c in (dev.children or [])
-                       if c.device_type in (DeviceType.StripSocket, DeviceType.Plug)]
+                       if c.device_type in (DeviceType.StripSocket, DeviceType.Plug,
+                                            DeviceType.Fan, DeviceType.Dimmer,
+                                            DeviceType.WallSwitch, DeviceType.Bulb)]
+            # Part names can repeat or be blank (a KS240's fan and light often
+            # share one): then name each part by what it is, and match it
+            # by its ID rather than its name.
+            names = [norm(c.alias) for c in outlets]
+            clash = len(set(names)) < len(names) or not all(names)
+            parts, targets = {}, []
+            for c in outlets:
+                k = fam.child_kind(c)
+                label = (f"{c.alias} {k}" if c.alias and not c.alias.startswith("#")
+                         else k).strip().title() if clash else c.alias
+                parts[label] = k
+                targets.append((label, label, getattr(c, "device_id", None)))
+            if not outlets:
+                targets = [(None, dev.alias, None)]
             rows = []
-            targets = [(None, dev.alias, None)] if not outlets else \
-                [(c.alias, c.alias, getattr(c, "device_id", None)) for c in outlets]
             for child, label, child_id in targets:
                 key = f"{KEY}{norm(mac)}" + (f"_{slug(child)}" if child else "")
-                kind = "light" if (dimmer and not child) else "switch"
-                suggested = f"{kind}." + (slug(f"{dev.alias or ''} {child}") if child
-                                          else slug(dev.alias or dev.model))
+                kind = parts[child] if child else fam.device_kind(dev)
+                suggested = f"{component_of(kind)}." + (
+                    slug(f"{dev.alias or ''} {child}") if child
+                    else slug(dev.alias or dev.model))
                 existing = configured.get((ip, norm(child or "")))
                 rows.append({
                     "key": key, "child": child, "child_id": child_id,
@@ -1281,8 +1580,7 @@ class Bridge:
                 self.removed.append({"key": key, "topics": sorted(topics)})
             else:
                 kind = next(i.get("kind") for i in group["items"] if i["key"] == key)
-                self.removed.append({"key": key, "component":
-                                     "light" if kind == "light" else "switch"})
+                self.removed.append({"key": key, "component": component_of(kind)})
         self.reload.set()
 
     async def return_to_tplink(self, ids):
@@ -1324,7 +1622,7 @@ class Bridge:
                     continue
                 d = {k: it[k] for k in ("key", "name", "host", "mac", "kind")
                      if it.get(k)}
-                for k in ("child", "device", "entity_id", "id_prefix"):
+                for k in ("child", "child_id", "device", "entity_id", "id_prefix"):
                     if it.get(k):
                         d[k] = it[k]
                 store.append(d)
@@ -1347,8 +1645,8 @@ class Bridge:
             if live is not None and getattr(live, "is_hub", False):
                 self.removed.append({"key": key, "topics": live.topics()})
             elif key not in {d["key"] for d in self.opts.get("devices", [])}:
-                self.removed.append({"key": key, "component":
-                                     "light" if gone[0].get("kind") == "light" else "switch"})
+                self.removed.append({"key": key,
+                                     "component": component_of(gone[0].get("kind"))})
             self.reload.set()
             return web.json_response({"removed": key})
 
@@ -1505,7 +1803,7 @@ $('#scan').onclick=async()=>{$('#scan').disabled=true;$('#msg').textContent='Sca
 $('#add').onclick=async()=>{const items=[...document.querySelectorAll('.pick:checked')].map(c=>{const x=rows[c.dataset.i],
  el=document.querySelector(`input.eid[data-i="${c.dataset.i}"],input.hpref[data-i="${c.dataset.i}"]`),v=el?el.value.trim():'';
  return x.kind==='hub'?{key:x.key,name:x.alias||'Hub',host:x.host,mac:x.mac,kind:'hub',id_prefix:v}:
- {key:x.key,name:x.child||x.alias,host:x.host,mac:x.mac,kind:x.kind,child:x.child,device:x.child?x.alias:null,entity_id:v||null}});
+ {key:x.key,name:x.child||x.alias,host:x.host,mac:x.mac,kind:x.kind,child:x.child,child_id:x.child_id||null,device:x.child?x.alias:null,entity_id:v||null}});
  const r=await api('add',{items});$('#msg').textContent=`Added ${r.added}. They appear in HA within a few seconds.`;
  $('#add').disabled=true;document.querySelectorAll('.pick:checked').forEach(c=>{c.checked=false;c.disabled=true});setTimeout(loadCur,4000)};
 $('#plan').onclick=async()=>{$('#plan').disabled=true;$('#pmsg').textContent='Scanning and building plan (about 30 s)...';

@@ -64,7 +64,14 @@ need re-picking the device afterwards, as they did after migrating.
 | Plug, wall switch | Switch, plus power, today's and total energy where the device measures it |
 | Power strip | One switch per outlet (with energy where measured) |
 | Dimmer, bulb, light strip | Light with brightness; colour bulbs also get colour and white temperature |
-| Tapo hub | Its motion, contact and other sensors |
+| Switch with motion sensor (ES20M, KS200M, KS220M) | The switch or dimmer, plus motion and ambient-light sensors |
+| KS240 fan/light switch | A fan with four speeds, and the light |
+| Tapo robot vacuum (RV20, RV30) | Vacuum (start, pause, dock, locate, suction level, status) and a battery sensor |
+| Tapo or Kasa hub | Its motion, contact, water-leak, temperature, humidity and battery sensors; radiator valves as thermostats; hub switches; buttons as events (use them as automation triggers) |
+
+Migrate from TP-Link and Return to TP-Link keep entity IDs for switches,
+lights, energy sensors and hub sensors. Thermostats, fans, vacuums and
+buttons are added fresh, so check automations that use them afterwards.
 
 ## Options
 

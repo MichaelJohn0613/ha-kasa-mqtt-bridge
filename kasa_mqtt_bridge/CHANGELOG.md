@@ -3,9 +3,25 @@
 ## 2.1.0
 
 - **Colour bulbs**: Tapo and Kasa colour bulbs and light strips (e.g. L530,
-  L535, L900, KL125, KL130) now have colour and white colour temperature in
-  Home Assistant, not just brightness. Dimmers and white-only bulbs are
-  unchanged.
+  L535, L900, KL125, KL130) now have colour and white colour temperature,
+  not just brightness. Dimmers and white-only bulbs are unchanged.
+- **Radiator valves** (KE100, KE110) on a Kasa KH100 or Tapo H100/H200 hub
+  appear as thermostats: heat/off, target temperature, current temperature
+  and whether they're heating.
+- **Hub switches** (S210, S220) paired to a hub appear as switches.
+- **Hub buttons** (S200B, S200D) appear as event entities, so presses can
+  trigger automations (single and double click; other kinds of press are
+  picked up as they happen).
+- **KS240 fan/light switch**: the fan appears as a fan with four speeds,
+  next to its light.
+- **Switches with motion sensors** (ES20M, KS200M, KS220M) also get motion
+  and ambient-light sensors.
+- **Tapo robot vacuums** (RV20, RV30): start, pause, return to dock, locate,
+  suction level, status and battery.
+- Scan searches the Home Assistant machine's own network when no network is
+  set.
+- Parts of a device that share a name (often a KS240's fan and light) are
+  now told apart by their ID.
 
 ## 2.0.0 - first public release
 

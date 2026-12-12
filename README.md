@@ -32,7 +32,14 @@ integration catches up.
 | Plugs, wall switches | Switch, plus power and today's/total energy where measured |
 | Power strips | One switch per outlet, with energy where measured |
 | Dimmers, bulbs, light strips | Light with brightness, plus colour and white temperature on colour bulbs |
-| Tapo hubs (e.g. H100) | The hub's motion, contact, water-leak, temperature, humidity and battery sensors |
+| Switches with motion sensors (ES20M, KS200M, KS220M) | The switch or dimmer, plus motion and ambient-light sensors |
+| KS240 fan/light switch | A fan with four speeds, and the light |
+| Tapo robot vacuums (RV20, RV30) | Vacuum: start, pause, dock, locate, suction level, status; battery sensor |
+| Hubs: Tapo H100/H200, Kasa KH100 | Every paired device: motion, contact, water-leak, temperature, humidity and battery sensors; radiator valves (KE100/KE110) as thermostats; S210/S220 hub switches; S200B/S200D buttons as events |
+
+Devices marked with model numbers above are tested against python-kasa's
+simulator with recorded data from real devices. If you own one, reports
+that it works (or doesn't) are very welcome - see [Support](#support).
 
 Local only: the bridge talks to devices on your network. Your TP-Link account
 email and password are needed for the local handshake that newer firmware
