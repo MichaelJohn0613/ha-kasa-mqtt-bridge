@@ -1,0 +1,39 @@
+#include <tunables/global>
+
+profile kasa_mqtt_bridge flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  # Files. Python and the S6 init touch many paths, so file access is broad;
+  # the folders Home Assistant maps in are read-only except /data.
+  file,
+  /init ix,
+  /bin/** ix,
+  /usr/bin/** ix,
+  /usr/local/bin/** ix,
+  /package/** ix,
+  /command/** ix,
+  /run/** rwix,
+  /data/** rw,
+  /tmp/** rwk,
+
+  # Network: TCP/UDP to the Kasa/Tapo devices (scans ask each address directly),
+  # MQTT, the Supervisor API and the sidebar page; netlink to list the
+  # local networks to scan; unix sockets for S6.
+  network inet,
+  network inet6,
+  network netlink raw,
+  network unix,
+
+  signal (send, receive),
+
+  # What the S6 init needs to set the container up. Nothing else: no raw
+  # sockets, no admin rights, no module loading.
+  capability chown,
+  capability dac_override,
+  capability dac_read_search,
+  capability fowner,
+  capability fsetid,
+  capability kill,
+  capability setgid,
+  capability setuid,
+}

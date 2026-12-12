@@ -1,0 +1,48 @@
+configuration:
+  kasa_username:
+    name: TP-Link account email
+    description: >-
+      The email you sign in to the Kasa or Tapo app with. Needed for devices
+      on newer (KLAP/TPAP) firmware.
+  kasa_password:
+    name: TP-Link account password
+    description: The password for that TP-Link account.
+  poll_interval:
+    name: Poll interval
+    description: >-
+      Seconds between state checks of each plug, switch and bulb (2-300).
+      Changes made in Home Assistant show at once; this only affects how fast
+      changes made elsewhere (the Kasa app, the wall button) appear.
+  hub_poll_interval:
+    name: Hub poll interval
+    description: >-
+      Seconds between checks of a Tapo hub's sensors (1-60). Lower makes motion
+      and door sensors react faster.
+  log_level:
+    name: Log level
+    description: How much the app writes to its log. Use debug only while troubleshooting.
+  mqtt_host:
+    name: MQTT broker host
+    description: >-
+      Leave empty to use the Mosquitto broker app automatically. Set only for
+      a different broker.
+  mqtt_port:
+    name: MQTT broker port
+    description: Only used with a broker host above. Usually 1883.
+  mqtt_username:
+    name: MQTT username
+    description: Only used with a broker host above.
+  mqtt_password:
+    name: MQTT password
+    description: Only used with a broker host above.
+  scan_network:
+    name: Network to scan
+    description: >-
+      The network the Scan button searches, for example 192.168.4.0/24. Needed
+      for the first scan; after that, the networks of devices already added
+      are searched too.
+  devices:
+    name: Devices (advanced)
+    description: >-
+      Devices defined by hand. Most people leave this empty and add devices
+      from the Kasa Bridge page in the sidebar instead.

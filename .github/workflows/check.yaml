@@ -1,0 +1,40 @@
+name: Check app
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: App linter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint config.yaml
+        uses: frenck/action-addon-linter@v2
+        with:
+          path: "./kasa_mqtt_bridge"
+
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t kasa-bridge-test ./kasa_mqtt_bridge
+      - name: Bridge and libraries import
+        run: >
+          docker run --rm --entrypoint python3 kasa-bridge-test -c
+          "import importlib.util as u;
+          s = u.spec_from_file_location('b', '/bridge.py');
+          m = u.module_from_spec(s); s.loader.exec_module(m);
+          print('bridge', m.VERSION, 'python-kasa', m.kasa_version)"

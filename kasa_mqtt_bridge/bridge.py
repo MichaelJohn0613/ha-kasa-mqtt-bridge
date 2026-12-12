@@ -6,7 +6,8 @@ take over entities already used by automations.
 
 Devices come from two places:
   * the app's Configuration (options.json "devices") - fixed, edited in YAML
-  * the sidebar page (stored in /data/devices.json) - added via Scan
+  * the sidebar page (stored in /data/devices.json, which is included in the
+    app's backups) - added via Scan
 """
 import asyncio
 import difflib
@@ -31,9 +32,13 @@ kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
 BASE = "kasa_bridge"
 STATUS = f"{BASE}/status"
-VERSION = "1.11.2"
-STORE = "/share/kasa_mqtt_bridge/devices.json"
-OLD_STORE = "/data/devices.json"
+VERSION = "1.12.0"
+STORE = "/data/devices.json"
+# Where 1.9.0-1.11.x kept the list (so it could be carried over from the
+# earlier local app). Read once to migrate; never written or deleted, so it
+# stays as a backup.
+LEGACY_STORE = "/share/kasa_mqtt_bridge/devices.json"
+MIGRATED = "/data/.store_migrated"
 UI_PORT = 8642
 INGRESS_IP = "172.30.32.2"
 SUPPORTED = {DeviceType.Plug, DeviceType.Strip, DeviceType.WallSwitch,
@@ -45,14 +50,30 @@ def load_options():
         return json.load(f)
 
 
-def load_store():
-    if not os.path.exists(STORE) and os.path.exists(OLD_STORE):
-        os.makedirs(os.path.dirname(STORE), exist_ok=True)
-        with open(OLD_STORE) as f:
+def migrate_store():
+    """One time: bring the device list from /share into /data.
+
+    Copies when /data has no list, or has an older one (left over from before
+    the move to /share). The /share file is never changed.
+    """
+    if os.path.exists(MIGRATED) or not os.path.exists(LEGACY_STORE):
+        return
+    if (not os.path.exists(STORE)
+            or os.path.getmtime(LEGACY_STORE) > os.path.getmtime(STORE)):
+        with open(LEGACY_STORE) as f:
             data = f.read()
-        with open(STORE, "w") as f:
+        json.loads(data)  # refuse to migrate a damaged file
+        tmp = STORE + ".tmp"
+        with open(tmp, "w") as f:
             f.write(data)
-        log.info("device list moved to %s", STORE)
+        os.replace(tmp, STORE)
+        log.info("device list copied from %s to %s (the old file is kept)",
+                 LEGACY_STORE, STORE)
+    with open(MIGRATED, "w") as f:
+        f.write(VERSION)
+
+
+def load_store():
     try:
         with open(STORE) as f:
             return json.load(f)
@@ -1307,6 +1328,10 @@ async def main():
                         format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
     log.info("Kasa MQTT Bridge %s, python-kasa %s", VERSION, kasa_version)
+    try:
+        migrate_store()
+    except (OSError, ValueError) as e:
+        log.error("could not copy the device list from %s: %s", LEGACY_STORE, e)
     bridge = Bridge(opts)
     await bridge.run_ui()
     await bridge.run_mqtt()

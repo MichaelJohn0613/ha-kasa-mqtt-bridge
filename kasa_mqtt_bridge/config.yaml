@@ -1,5 +1,5 @@
 name: Kasa MQTT Bridge
-version: "1.11.2"
+version: "1.12.0"
 slug: kasa_mqtt_bridge
 description: Local control of TP-Link Kasa/Tapo devices (incl. TPAP firmware) over MQTT, keeping existing entity IDs
 url: https://github.com/MichaelJohn0613/ha-kasa-mqtt-bridge
@@ -13,8 +13,10 @@ services:
   - mqtt:need
 homeassistant_api: true
 map:
-  - homeassistant_config:ro
-  - share:rw
+  # Read-only: HA's .storage, to find TP-Link entities when migrating
+  - type: homeassistant_config
+  # Read-only: only to copy the device list kept here by 1.9.0-1.11.x
+  - type: share
 ingress: true
 ingress_port: 8642
 panel_icon: mdi:lightbulb-group
