@@ -34,7 +34,7 @@ kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
 BASE = "kasa_bridge"
 STATUS = f"{BASE}/status"
-VERSION = "2.1.0"
+VERSION = "2.1.0-dev.1"
 STORE = "/data/devices.json"
 # Where 1.9.0-1.11.x kept the list (so it could be carried over from the
 # earlier local app). Read once to migrate; never written or deleted, so it
@@ -1245,7 +1245,7 @@ class Bridge:
 
     def ui_app(self):
         app = web.Application(middlewares=[only_ingress])
-        app.router.add_get("/", lambda r: web.Response(text=PAGE,
+        app.router.add_get("/", lambda r: web.Response(text=page_html(),
                                                        content_type="text/html"))
 
         async def list_(request):
@@ -1351,6 +1351,17 @@ async def only_ingress(request, handler):
     if request.remote != INGRESS_IP and not os.environ.get("KASA_BRIDGE_DEV"):
         return web.Response(status=403, text="Use the Kasa Bridge page in Home Assistant")
     return await handler(request)
+
+
+def page_html():
+    """The page, with a banner when this is a development build."""
+    if "dev" not in VERSION:
+        return PAGE
+    banner = ('<div style="background:#e65100;color:#fff;padding:8px 12px;border-radius:6px;'
+              'margin-bottom:12px;font-weight:600">DEVELOPMENT BUILD ' + VERSION +
+              ' - for testing only. Don\'t add devices that the regular Kasa MQTT '
+              'Bridge already controls.</div>')
+    return PAGE.replace("<body>", "<body>" + banner, 1)
 
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8">

@@ -106,8 +106,11 @@ email first).
 Work in progress happens on the `dev` branch and is merged into `main` once
 it's tested. To try a development build, add
 `https://github.com/MichaelJohn0613/ha-kasa-mqtt-bridge#dev` as a repository:
-it installs as a separate app with its own device list, so stop the regular
-app while testing, and don't run both against the same devices.
+it installs as a separate app with its own device list. It's labelled so you
+can't mix the two up: it's called **Kasa MQTT Bridge (dev)**, has a version
+like `2.1.0-dev.1`, shows a flask icon and **Kasa Bridge (dev)** in the
+sidebar, and its page has an orange "development build" banner. Only add
+devices to it that the regular app doesn't control.
 
 ## License
 
