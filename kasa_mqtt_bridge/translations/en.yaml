@@ -38,9 +38,9 @@ configuration:
   scan_network:
     name: Network to scan
     description: >-
-      The network the Scan button searches, for example 192.168.1.0/24. Needed
-      for the first scan; after that, the networks of devices already added
-      are searched too.
+      The network the Scan button searches, for example 192.168.1.0/24. Leave
+      empty to search the Home Assistant machine's own network. The networks
+      of devices already added are always searched too.
   devices:
     name: Devices (advanced)
     description: >-

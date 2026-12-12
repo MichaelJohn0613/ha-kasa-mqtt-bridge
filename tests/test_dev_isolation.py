@@ -56,3 +56,26 @@ def test_release_build_still_migrates(tmp_path):
     Path(m.LEGACY_STORE).write_text(json.dumps(PROD_LIST))
     m.migrate_store()
     assert m.load_store() == PROD_LIST
+
+
+def test_scan_falls_back_to_host_network(tmp_path, monkeypatch):
+    m = load("2.1.0", tmp_path)
+    info = {"data": {"interfaces": [
+        {"interface": "end0", "enabled": True, "connected": True,
+         "ipv4": {"address": ["192.168.4.44/24"]}},
+        {"interface": "wlan0", "enabled": False, "connected": False,
+         "ipv4": {"address": ["10.9.9.9/24"]}},
+        {"interface": "wide", "enabled": True, "connected": True,
+         "ipv4": {"address": ["10.1.2.3/16"]}}]}}
+    monkeypatch.setattr(m, "supervisor_request", lambda method, path: info)
+    nets = {str(n) for n in m.host_networks()}
+    assert nets == {"192.168.4.0/24", "10.1.0.0/22"}     # wide ones capped
+
+
+def test_host_network_failure_is_harmless(tmp_path, monkeypatch):
+    m = load("2.1.0", tmp_path)
+
+    def boom(method, path):
+        raise OSError("no supervisor")
+    monkeypatch.setattr(m, "supervisor_request", boom)
+    assert m.host_networks() == set()

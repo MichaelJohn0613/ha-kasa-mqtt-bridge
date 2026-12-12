@@ -32,7 +32,7 @@ import return_to_tplink as rtt
 
 kasa_version = _v("python-kasa")
 log = logging.getLogger("kasa_bridge")
-VERSION = "2.1.0-dev.2"
+VERSION = "2.1.0-dev.3"
 # A development build must never touch the regular app's devices: it uses
 # its own MQTT topics, its own entity unique IDs and never imports a device
 # list, so both can run side by side.
@@ -133,6 +133,31 @@ def supervisor_request(method, path):
     with urllib.request.urlopen(req, timeout=30) as r:
         body = r.read()
     return json.loads(body) if body else {}
+
+
+def host_networks():
+    """The Home Assistant machine's own IPv4 networks (from the Supervisor),
+    for scanning when no network is set and no device is known yet. Capped
+    at /22 so a wide network can't turn into thousands of probes."""
+    nets = set()
+    try:
+        info = supervisor_request("GET", "/network/info").get("data", {})
+    except Exception as ex:
+        log.warning("could not read the host's network from the Supervisor: %s", ex)
+        return nets
+    for iface in info.get("interfaces", []):
+        if not iface.get("enabled", True) or not iface.get("connected", True):
+            continue
+        for addr in (iface.get("ipv4") or {}).get("address", []) or []:
+            try:
+                n = ipaddress.ip_interface(addr).network
+            except ValueError:
+                continue
+            if n.version == 4 and not n.is_loopback and not n.is_link_local:
+                if n.prefixlen < 22:
+                    n = ipaddress.ip_interface(f"{addr.split('/')[0]}/22").network
+                nets.add(n)
+    return nets
 
 
 def remove_config_entry(entry_id):
@@ -867,6 +892,8 @@ class Bridge:
                 nets.add(ipaddress.ip_network(f"{c}/24", strict=False))
             except ValueError:
                 pass
+        if not nets:
+            nets = host_networks()
         return nets
 
     async def scan(self):
@@ -885,7 +912,12 @@ class Bridge:
                     unsupported.append({"host": ip, "error": str(ex)})
                 except Exception:
                     pass
-        hosts = {str(h) for n in self.subnets() for h in n.hosts()}
+        nets = self.subnets()
+        if not nets:
+            return {"devices": [], "unsupported": [], "note":
+                    "No network to scan - set 'Network to scan' in the app's "
+                    "Configuration (for example 192.168.1.0/24)."}
+        hosts = {str(h) for n in nets for h in n.hosts()}
         await asyncio.gather(*(ask(ip) for ip in hosts))
         sem = asyncio.Semaphore(5)
         configured = {(e.conn.host, norm(e.child or "")): e for e in self.entities}
@@ -1469,7 +1501,7 @@ function renderScan(){const r=lastScan;if(!r)return;rows=[];let shown=0,onBridge
  document.querySelectorAll('.pick').forEach(c=>c.onchange=()=>$('#add').disabled=!document.querySelector('.pick:checked'));
  $('#add').disabled=true;check()}
 $('#scan').onclick=async()=>{$('#scan').disabled=true;$('#msg').textContent='Scanning (about 30 s)...';
- try{lastScan=await api('scan',{});renderScan()}catch(e){$('#msg').textContent='Scan failed: '+e.message}$('#scan').disabled=false};
+ try{lastScan=await api('scan',{});if(lastScan.note){$('#found').innerHTML='';$('#msg').innerHTML='<span class="warn">'+esc(lastScan.note)+'</span>'}else renderScan()}catch(e){$('#msg').textContent='Scan failed: '+e.message}$('#scan').disabled=false};
 $('#add').onclick=async()=>{const items=[...document.querySelectorAll('.pick:checked')].map(c=>{const x=rows[c.dataset.i],
  el=document.querySelector(`input.eid[data-i="${c.dataset.i}"],input.hpref[data-i="${c.dataset.i}"]`),v=el?el.value.trim():'';
  return x.kind==='hub'?{key:x.key,name:x.alias||'Hub',host:x.host,mac:x.mac,kind:'hub',id_prefix:v}:
